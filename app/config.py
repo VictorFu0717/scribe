@@ -208,4 +208,10 @@ AUTH_MODE = os.getenv("AUTH_MODE", "jwt")
 # --- 開發期多租戶佔位(AUTH_REQUIRED=false 時的退回身分)---
 DEFAULT_USER = os.getenv("DEFAULT_USER", "dev")
 
+# --- 管理介面 (/admin,唯讀 DB 檢視) ---
+# 預設關閉。這個頁面看得到**所有使用者**的逐字稿與摘要,不該在沒設密鑰時開著:
+# 設了 ADMIN_TOKEN 才會掛上路由,且每個資料端點都要帶 X-Admin-Token。
+# 正式環境建議再加一層(只綁 127.0.0.1 或擋在反向代理後面)。
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+
 PORT = int(os.getenv("PORT", "8005"))

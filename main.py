@@ -8,10 +8,14 @@
     app/db.py                SQLite 儲存(meetings/transcripts/summaries)
     app/ws.py                /ws/asr 即時轉錄 + 說話者辨識 + 定稿寫入
     app/routers/meetings.py  會議 CRUD
+    app/routers/admin.py     /admin 唯讀 DB 檢視(設了 ADMIN_TOKEN 才掛載)
     app/chat_qa.py           /meeting/chat 單場問答(舊端點,待 agentic 助理取代)
 
 執行:
     python main.py           # 預設 :8005(需先起 Qwen3-ASR@:9000、對話 LLM@:8004)
+
+    # 完整指令
+    ADMIN_TOKEN=<自己產一組,別用在 repo 裡看得到的值> CHAT_BASE_URL=http://localhost:11434/v1 CHAT_MODEL=qwen3.8:latest CHAT_API_KEY=ollama AUTH_REQUIRED=1 DIARIZE_SEGMENT=speaker STREAM_BACKEND=nano .venv/bin/python main.py
 """
 
 from __future__ import annotations
@@ -59,6 +63,12 @@ app.include_router(translate_router)
 app.include_router(upload_router)
 app.include_router(assistant_router)
 app.include_router(qa_router)
+
+# /admin 唯讀資料庫檢視 —— 看得到所有使用者的逐字稿,所以設了 ADMIN_TOKEN 才掛載
+if config.ADMIN_TOKEN:
+    from app.routers.admin import router as admin_router
+    app.include_router(admin_router)
+    print("[admin] /admin 已啟用(需帶 X-Admin-Token)")
 
 
 @app.get("/health")

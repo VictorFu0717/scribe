@@ -64,7 +64,9 @@ app/
 ├── translate.py           留檔翻譯(SSE)
 ├── chat_qa.py             /meeting/chat 單場問答(舊端點)
 ├── auth.py                ⑦ JWT / Tailscale 身分
-└── routers/meetings.py    會議 CRUD + 標籤 + reindex
+├── static/admin.html      /admin 的頁面(單檔,不依賴 CDN)
+├── routers/meetings.py    會議 CRUD + 標籤 + reindex
+└── routers/admin.py       /admin 唯讀 DB 檢視(設了 ADMIN_TOKEN 才掛載)
 docs/                      架構圖(README 內嵌)
 ```
 
@@ -484,6 +486,7 @@ GET /meetings/{id}/translation?target=en  → {"target","text"}   (未翻過回 
 | `AUTH_SECRET` | `dev-insecure...` | JWT 簽章密鑰（`jwt` 模式;**正式務必覆寫**,>=32 bytes）|
 | `AUTH_TTL` | `43200` | token 有效秒數（12h）|
 | `AUTH_REQUIRED` | `0` | (`jwt` 模式) `1`=強制 Bearer;`0`=沒帶退回 `X-User-Id`/`DEFAULT_USER` |
+| `ADMIN_TOKEN` | *(空)* | 設了才掛載 `/admin` 唯讀 DB 檢視頁;每個資料端點都要帶 `X-Admin-Token` |
 | `UPLOAD_MAX_SEG_SEC` | `30` | 上傳轉錄:過長 VAD 段的再切秒數 |
 | `UPLOAD_CONCURRENCY` | `8` | 上傳轉錄:同時打 Qwen3-ASR 的段數上限 |
 | `STREAM_MODEL` / `VAD_MODEL` | `paraformer-zh-streaming` / `fsmn-vad` | 預覽 / 斷句模型 |
@@ -620,6 +623,33 @@ STREAM_BACKEND=paraformer python main.py         # 切回舊的輕量預覽
 
 - `test.html` — 瀏覽器：錄音 → 逐字/定稿 → 同頁問這場會議
 - `test_qa.py` — 命令列驗證 `/meeting/chat`（多輪對話 + 一題故意問逐字稿沒有的）
+
+### `/admin` — 資料庫檢視（唯讀）
+
+```bash
+ADMIN_TOKEN=隨便一串夠長的字 ... python main.py
+# 瀏覽器開 http://127.0.0.1:8005/admin  （或 /admin#你的token 直接帶入）
+```
+
+**沒設 `ADMIN_TOKEN` 就不掛載這條路由**——這頁看得到所有使用者的逐字稿與摘要，
+不該在沒密鑰時開著。正式環境建議再擋一層（只綁 127.0.0.1 或放在反向代理後面）。
+
+四個分頁：
+
+| 分頁 | 看什麼 |
+|---|---|
+| 總覽 | 各表筆數、DB/WAL 檔案大小、**健康檢查** |
+| 會議 | 會議清單（可依標題／`user_id`／標籤過濾），點一列展開逐字稿、摘要、切塊 |
+| 資料表 | 單表分頁瀏覽 |
+| SQL | 自己下 `SELECT`／`WITH`／`PRAGMA table_info`，附幾個常用查詢 |
+
+健康檢查抓的是「看起來正常但其實壞掉」的狀況，單表 dump 看不出來：
+沒有向量的 chunk（語意檢索搜不到）、重複的 chunk（佔掉 top-k 名額）、
+沒摘要的會議（畫圖與檢索會退回逐字稿）、卡在非 `done` 狀態的會議。
+
+**寫入防護靠連線本身**：所有查詢都用 `file:scribe.db?mode=ro` 開啟，
+`DELETE`／`UPDATE`／`CREATE` 一律拿到 `attempt to write a readonly database`。
+SQL 分頁另外擋掉非 SELECT 開頭與多句，但那只是為了給出好一點的錯誤訊息，不是主要防線。
 
 ---
 
