@@ -73,10 +73,15 @@ if config.ADMIN_TOKEN:
 
 @app.get("/health")
 async def health():
+    # 預覽後端回報的是**實際生效的**,不是 STREAM_BACKEND 設定值:nano 載入失敗
+    # 會安靜退回 paraformer,只看設定值會以為還在跑 nano(見 nano_asr.status())。
+    nano = nano_asr.status()
     return {
         "status": "ok",
         "loaded": models.is_loaded(),
-        "preview_model": config.STREAM_MODEL,
+        "preview_backend": "nano" if nano == "ready" else "paraformer",
+        "nano_status": nano,                      # off | loading | ready | failed
+        "preview_model": config.NANO_MODEL if nano == "ready" else config.STREAM_MODEL,
         "vad_model": config.VAD_MODEL,
         "finalize_model": config.QWEN_MODEL,
         "vllm": config.VLLM_BASE_URL,

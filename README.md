@@ -458,6 +458,17 @@ GET /meetings/{id}/translation?target=en  → {"target","text"}   (未翻過回 
 ### `GET /health`
 回傳各模型載入狀態。
 
+```json
+{"status":"ok","loaded":true,
+ "preview_backend":"nano","nano_status":"ready",
+ "preview_model":"FunAudioLLM/Fun-ASR-Nano-2512","vad_model":"fsmn-vad",
+ "finalize_model":"Qwen/Qwen3-ASR-1.7B","vllm":"...","chat_llm":"..."}
+```
+
+`preview_backend` / `preview_model` 報的是**實際生效的引擎**,不是 `STREAM_BACKEND`
+設定值:nano 載入失敗會安靜退回 paraformer,只讀設定值會以為還在跑 nano。
+`nano_status` = `off` | `loading` | `ready` | `failed`。
+
 ---
 
 ## 設定（環境變數）
@@ -681,11 +692,27 @@ tar czf /tmp/pyannote.tgz -C ~/.cache/huggingface/hub models--pyannote--*
 `vec_chunks`(sqlite-vec 虛擬表)向量檢索照常可用 —— **不必重建索引**。
 真要用複製的,`scribe.db`、`-wal`、`-shm` 三個檔得一起。
 
-### 新機
+### 新機:系統套件(先裝,不然後面會卡)
 
 ```bash
-# 沿用與舊機相同的絕對路徑,IDE / 編輯器的既有設定才不用重設
-git clone https://github.com/VictorFu0717/scribe.git websocket_ASR && cd websocket_ASR
+sudo apt install -y python3.12-venv python3.12-dev build-essential
+```
+
+- `python3.12-venv` —— 沒有它 `python3.12 -m venv` 會因為缺 `ensurepip` 失敗
+  (PyCharm 內建的 virtualenv 可繞過,但指令列建不起來)。
+- `build-essential` + `python3.12-dev` —— **預設的 `STREAM_BACKEND=nano` 需要**。
+  nano 在本程序內跑 vLLM,vLLM 用 torch.compile/Inductor 即時編譯 kernel,
+  而 Triton 編譯時要 C 編譯器**和** `Python.h`。少任何一個都會
+  `InductorError` → **安靜退回 paraformer**(見下方第 5 點)。
+
+GPU 那側另外需要 NVIDIA driver 與 `nvidia-container-toolkit`
+(定稿服務跑在容器裡,少了它 `docker run --gpus all` 會
+`failed to discover GPU vendor from CDI`)。
+
+### 新機:安裝
+
+```bash
+git clone https://github.com/VictorFu0717/scribe.git scribe && cd scribe
 python3.12 -m venv .venv            # Python 版本要對齊舊機(目前 3.12)
 .venv/bin/pip install -r requirements.txt
 
@@ -694,12 +721,19 @@ mkdir -p ~/.cache/huggingface/hub && tar xzf /tmp/pyannote.tgz -C ~/.cache/huggi
 
 sudo systemctl enable --now ollama
 ollama pull qwen3.8 && ollama pull bge-m3      # 對話 LLM + embedding,約 18 GB
+
+# ⚠️ 先把 scribe 跑起來一次,**再**起定稿容器 —— 順序反了會中第 6 點的雷
+STREAM_BACKEND=nano .venv/bin/python main.py   # 等它印 [nano] ready. 後 Ctrl-C
 cd docker && docker compose up -d && cd ..     # Qwen3-ASR 定稿服務,首次抓 4.4 GB
 ```
 
 第一次啟動 scribe 會自動下載 Fun-ASR-Nano(3.3 GB)等模型,**會慢上幾分鐘,不是當掉**。
 
-### 四個會咬人的地方
+`ollama pull` 拿到的 tag 不一定叫 `latest`(可能是 `qwen3.8:27b`)。
+`CHAT_MODEL` 對不上就會找不到模型,用 `ollama cp qwen3.8:27b qwen3.8:latest`
+補個別名,或直接改 `CHAT_MODEL`。
+
+### 六個會咬人的地方
 
 **1. `NANO_GPU_FRAC` 是佔總顯存的比例,不是絕對值**
 
@@ -727,6 +761,45 @@ token 只代表身分,不代表權限。
 換機就換 IP,App 裡寫的 server 位址要跟著改。用 Tailscale 的話,
 把新機加進同一個 tailnet 並沿用機器名,App 那邊就不用動。
 
+**5. nano 起不來不會報錯,只會安靜退回 paraformer**
+
+少了 `build-essential` 或 `python3.12-dev` 時,vLLM 的 Inductor 編譯會失敗,
+但 server **照常啟動**、`/health` **照常回 `status: ok`**。唯一的徵兆是
+日誌裡一行 `[nano] 不可用,即時預覽退回 paraformer: ...`,很容易被模型載入
+的大量輸出蓋過去。代價是中英夾雜的英文詞召回 72.9% → 34.1%。
+
+所以 `/health` 多回了兩個欄位,**看的是實際生效的引擎而不是設定值**:
+
+```json
+{"preview_backend": "nano", "nano_status": "ready", "preview_model": "FunAudioLLM/Fun-ASR-Nano-2512"}
+```
+
+`nano_status` 是 `off`(沒開) / `loading`(載入中) / `ready` / `failed`(載過但失敗)。
+搬完機一定要確認它是 `ready` —— 只看 `status: ok` 看不出來。
+
+另一個硬指標是顯存:nano 載起來後 vLLM 的 EngineCore 行程會吃掉
+`NANO_GPU_FRAC` × 總顯存(96 GB 上約 9.6 GB)。沒看到這塊就是沒載起來。
+
+**6. 先起定稿容器再第一次跑 scribe,會把 HF cache 鎖住**
+
+`docker/docker-compose.yml` 把 host 的 `~/.cache/huggingface` 掛進容器,
+而容器**以 root 執行**。如果它比 scribe 先下載模型,就會在 host 上建出
+root 擁有的 `hub/.locks/` —— 那是 huggingface_hub 下載**任何**模型都要寫的
+鎖目錄,之後 scribe 以一般使用者身分跑就會:
+
+```
+Permission denied: '~/.cache/huggingface/hub/.locks/models--funasr--paraformer-zh-streaming'
+```
+
+所以上面的安裝順序是「scribe 先跑一次、容器後起」。已經中了的話,
+用容器自己的 root 權限改回來(不需要 host sudo):
+
+```bash
+docker run --rm -v "$HOME/.cache/huggingface:/c" alpine chown -R $(id -u):$(id -g) /c
+```
+
+要根治就在 compose 的服務下加 `user: "1000:1000"`,讓容器以你的身分寫檔。
+
 ### App 要不要重新登入
 
 取決於 `AUTH_SECRET`。JWT 用 HS256 簽(`app/auth.py`),
@@ -749,8 +822,21 @@ echo "AUTH_SECRET=$(openssl rand -hex 32)" >> .env    # .gitignore 已擋掉 .en
 ADMIN_TOKEN=$(openssl rand -hex 16) ... .venv/bin/python main.py
 ```
 
-開 `/admin` 總覽,對一下搬家前的筆數(會議 / 逐字稿 / 向量)。
-數字一致、健康檢查沒有多出「沒有向量的 chunk」,就是搬成功了。
+**① 資料** —— 開 `/admin` 總覽,對搬家前的筆數(會議 / 逐字稿 / `vec_chunks`)。
+數字一致、健康檢查沒有多出「沒有向量的 chunk」,就代表連向量索引都完整搬到了,
+不必 reindex。
+
+**② 預覽後端** —— `curl /health`,確認 `"nano_status": "ready"`。
+只看 `"status": "ok"` 看不出 nano 有沒有退回 paraformer(第 5 點)。
+
+**③ 語者分離** —— pyannote 抓不到模型時 `DIARIZE_BACKEND=auto` 會安靜退回
+campplus(DER 20.8% → 37.2%),一樣不報錯。直接驗它載得起來:
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -c "from app import pyannote_diar; print(pyannote_diar._build())"
+```
+
+`HF_HUB_OFFLINE=1` 是刻意的 —— 要證明它靠的是搬過去的快取,不是臨時連網抓的。
 
 ---
 

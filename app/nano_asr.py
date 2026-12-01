@@ -36,6 +36,23 @@ def enabled() -> bool:
     return config.STREAM_BACKEND == "nano" and not _unavailable
 
 
+def status() -> str:
+    """即時預覽後端的**實際**狀態 —— 看的是引擎,不是設定值。
+
+    off / loading / ready / failed。給 /health 用。
+
+    為什麼需要這個:nano 載入失敗時會安靜退回 paraformer(這是刻意的,
+    不讓預覽拖垮整條連線),但 server 照常啟動、/health 照常回 ok,
+    從外面完全看不出來 —— 而中英夾雜的英文詞召回已經從 72.9% 掉到 34.1%。
+    實際搬機時就踩過:少了 gcc 與 Python.h,nano 起不來而沒人發現。
+    """
+    if config.STREAM_BACKEND != "nano":
+        return "off"
+    if _unavailable:
+        return "failed"
+    return "ready" if _engine is not None else "loading"
+
+
 def _clean(text: str) -> str:
     """剝掉 vLLM 輸出夾帶的標記與雜訊(照搬官方 serve_realtime_ws._clean_asr_text)。"""
     text = re.sub(r"<[^>]*>", "", text or "")
