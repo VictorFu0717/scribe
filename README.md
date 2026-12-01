@@ -653,6 +653,107 @@ SQL 分頁另外擋掉非 SELECT 開頭與多句，但那只是為了給出好�
 
 ---
 
+## 搬遷到另一台機器
+
+**真正不可重建的只有一個檔案:`scribe.db`。** 其餘都能在新機重新產生。
+
+| 東西 | 位置 | 大小 | 怎麼辦 |
+|---|---|---|---|
+| **`scribe.db`** | 專案根目錄 | ~25 MB | 一定要搬(帳號、會議、逐字稿、摘要、向量全在裡面) |
+| **`AUTH_SECRET`** | 環境變數 | — | 決定 App 要不要重新登入(見下) |
+| pyannote 模型 | `~/.cache/huggingface/hub/models--pyannote--*` | 32 MB | gated,新機抓不到,要用複製的 |
+| 其餘模型 | HF cache / ollama | ~27 GB | 能連外就讓新機自己下載 |
+| `.venv` | 專案根目錄 | ~11 GB | **不要複製**,用 `requirements.txt` 重建 |
+
+**沒有音檔要搬** —— 音訊只進 `tempfile`(`app/upload.py`),處理完就刪,DB 只存文字。
+
+### 舊機:備份
+
+先把 server 停掉,再:
+
+```bash
+.venv/bin/python -c "import sqlite3; sqlite3.connect('scribe.db').execute(\"VACUUM INTO '/tmp/scribe-backup.db'\")"
+tar czf /tmp/pyannote.tgz -C ~/.cache/huggingface/hub models--pyannote--*
+```
+
+⚠️ **不要用 `cp scribe.db`**。DB 是 WAL 模式,最近的寫入可能還躺在 `scribe.db-wal` 裡,
+只複製主檔會掉資料。`VACUUM INTO` 會把 WAL 一起收進去,而且實測搬過去之後
+`vec_chunks`(sqlite-vec 虛擬表)向量檢索照常可用 —— **不必重建索引**。
+真要用複製的,`scribe.db`、`-wal`、`-shm` 三個檔得一起。
+
+### 新機
+
+```bash
+# 沿用與舊機相同的絕對路徑,IDE / 編輯器的既有設定才不用重設
+git clone https://github.com/VictorFu0717/scribe.git websocket_ASR && cd websocket_ASR
+python3.12 -m venv .venv            # Python 版本要對齊舊機(目前 3.12)
+.venv/bin/pip install -r requirements.txt
+
+cp /tmp/scribe-backup.db scribe.db
+mkdir -p ~/.cache/huggingface/hub && tar xzf /tmp/pyannote.tgz -C ~/.cache/huggingface/hub
+
+sudo systemctl enable --now ollama
+ollama pull qwen3.8 && ollama pull bge-m3      # 對話 LLM + embedding,約 18 GB
+cd docker && docker compose up -d && cd ..     # Qwen3-ASR 定稿服務,首次抓 4.4 GB
+```
+
+第一次啟動 scribe 會自動下載 Fun-ASR-Nano(3.3 GB)等模型,**會慢上幾分鐘,不是當掉**。
+
+### 四個會咬人的地方
+
+**1. `NANO_GPU_FRAC` 是佔總顯存的比例,不是絕對值**
+
+預設 0.10 在 96 GB 卡上是 9.6 GB;換到 24 GB 卡只剩 2.4 GB,而固定開銷就要 6.7 GB
+→ Fun-ASR-Nano 直接載不起來。換小卡要重算,而且還得算得下 qwen3.8(17 GB)與
+Qwen3-ASR(約 11.75 GB)。真的不夠就設 `STREAM_BACKEND=paraformer`,
+代價是英文詞召回從 72.9% 掉到 34.1%(見〈即時預覽後端〉)。
+
+**2. pyannote 模型是 gated,連得到網路也抓不下來**
+
+`pyannote/segmentation-3.0` 與 `pyannote/speaker-diarization-3.1` 對匿名請求一律回 **401**
+(同一組裡的 `wespeaker-voxceleb-resnet34-LM` 不是 gated,可以匿名抓)。
+要嘛照上面複製那 32 MB 的快取,要嘛在新機設 `HF_TOKEN` —— 但該帳號必須**已經在模型頁面同意過條款**,
+token 只代表身分,不代表權限。
+
+抓不到時**不會報錯**:`DIARIZE_BACKEND=auto` 會安靜地退回 campplus,
+語者分離 DER 從 20.8% 掉回 37.2%。啟動後要確認 log 裡沒有退回訊息。
+
+**3. 不要複製 `.venv`**
+
+11 GB,裡面是編譯過的 CUDA binary 與寫死的絕對路徑,換機必爛。一律用 `requirements.txt` 重建。
+
+**4. App 連的位址**
+
+換機就換 IP,App 裡寫的 server 位址要跟著改。用 Tailscale 的話,
+把新機加進同一個 tailnet 並沿用機器名,App 那邊就不用動。
+
+### App 要不要重新登入
+
+取決於 `AUTH_SECRET`。JWT 用 HS256 簽(`app/auth.py`),
+**secret 一樣 → 舊 token 繼續有效;不一樣 → 全部失效**。
+
+沒設環境變數時用的是 `app/config.py` 裡的預設字串,而那串**明文寫在公開的 repo 裡** ——
+等於任何人都能簽一個 JWT、把 `sub` 填成任意 user_id,讀走該使用者全部的逐字稿;
+`AUTH_REQUIRED=1` 擋不住,因為偽造的 token 驗得過。**正式部署一定要覆寫**:
+
+```bash
+echo "AUTH_SECRET=$(openssl rand -hex 32)" >> .env    # .gitignore 已擋掉 .env / *.env
+```
+
+換掉的代價只是 App 重新登入一次 —— 帳號密碼都還在 `scribe.db` 的 `users` 表,
+而且 `AUTH_TTL` 預設 12 小時,App 本來就要定期重拿 token。
+
+### 驗收
+
+```bash
+ADMIN_TOKEN=$(openssl rand -hex 16) ... .venv/bin/python main.py
+```
+
+開 `/admin` 總覽,對一下搬家前的筆數(會議 / 逐字稿 / 向量)。
+數字一致、健康檢查沒有多出「沒有向量的 chunk」,就是搬成功了。
+
+---
+
 ## 疑難排解（Docker / vLLM 常見雷）
 
 - **`No module named ...qwen3_asr`**：image 的 vLLM/transformers 不認得 `qwen3_asr` → 定稿服務要裝 `qwen-asr` 並用 `qwen-asr-serve` 入口（見 `docker/Dockerfile`）。
