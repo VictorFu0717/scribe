@@ -1,4 +1,4 @@
-# scribe server 直接相依(不含 docker 內的 vLLM/qwen-asr —— 那些在 docker/ 自成一套)
+# scribe server 直接相依(不含 docker/ 裡的 qwen-asr 定稿服務 —— 那套自成一個容器)
 # 安裝:pip install -r requirements.txt
 # 註:torch/torchaudio 請依你的 CUDA 版本安裝對應 wheel;funasr 會用到。
 
@@ -18,6 +18,13 @@ numpy==2.2.6
 soundfile==0.14.0
 librosa==0.11.0                # 上傳檔案載入/重採樣
 OpenCC==1.4.1                  # 簡->繁台灣用語
+
+# STREAM_BACKEND=nano(**預設值**)的即時預覽要用:funasr 會在本程序內起一個 vLLM 跑
+# Fun-ASR-Nano(app/nano_asr.py:86 → funasr/.../inference_vllm.py:171 的 from vllm import LLM)。
+# 跟 docker/ 那個 Qwen3-ASR 定稿服務不是同一個東西:那是獨立的 HTTP 服務,這個在 scribe 程序裡。
+# 設 STREAM_BACKEND=paraformer 才用不到它 —— 但預設是 nano,少裝這行 server 起不來。
+# 版本是綁死的:vllm 0.14.0 / torch 2.9.1 / transformers 4.57.6 才是實測跑得動的組合。
+vllm==0.14.0
 
 # 儲存 / RAG
 aiosqlite==0.22.1
