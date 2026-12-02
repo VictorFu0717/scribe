@@ -90,7 +90,8 @@ SYSTEM = (
 
 
 async def _run_tool(name: str, args_str: str, user: str, events: list,
-                    default_mid: str | None = None) -> str:
+                    default_mid: str | None = None,
+                    texts: tuple[str, ...] = ()) -> str:
     try:
         args = json.loads(args_str or "{}")
     except Exception:
@@ -126,10 +127,9 @@ async def _run_tool(name: str, args_str: str, user: str, events: list,
         # 與其反問使用者,不如依序退回:目前這場 → 最近一場。
         mid = args.get("meeting_id") or default_mid or ""
         if not mid:
-            ms = await db.list_meetings(user)
-            if not ms:
+            mid = await _resolve_mid(user, None, texts)
+            if not mid:
                 return "這個帳號還沒有任何會議,沒有東西可以畫"
-            mid = ms[0]["id"]
         m = await db.get_meeting(user, mid)
         if m is None:
             return "找不到該會議"
@@ -152,15 +152,56 @@ async def _run_tool(name: str, args_str: str, user: str, events: list,
     return f"未知工具:{name}"
 
 
-# 模型「宣稱畫好了」的講法。實測 qwen3.8 會直接寫「已把這場會議畫成關係圖,圖已顯示在
-# 畫面上」卻根本沒呼叫工具 —— 光靠系統提示勸不動,只能在 server 這邊兜底。
-# 「同一句話裡」有宣稱詞 + 圖種詞才算數(句末標點就斷開),才不會把
-# 「上次那張流程圖的第三步是什麼」這種單純提到圖的回答也當成宣稱。
-_CLAIMED = re.compile(r"(已|幫你|為您|完成|好了|顯示在|呈現|如下)[^。\n！？!?]{0,60}"
-                      r"(流程圖|關係圖|關聯圖|心智圖|時間軸|圖表)")
+# --- 模型「宣稱畫好了」卻沒真的畫 —— server 端兜底 -------------------------
+# 實測 qwen3.8 會直接寫「已把這場會議畫成關係圖,圖已顯示在畫面上」卻根本沒呼叫工具,
+# 光靠系統提示勸不動。但補畫要**同時**滿足兩個條件,少一個就不補:
+#   ① 使用者這句真的在要圖 —— 否則問「待辦有哪些」、回答裡出現「已完成系統流程圖的設計」
+#                            就會莫名其妙冒出一張圖
+#   ② 助理宣稱畫好了       —— 否則助理合理的反問(「要畫哪一場?」)會被一張圖蓋掉
+_DIAGRAM_NOUN = re.compile(r"(流程圖|關係圖|關聯圖|心智圖|腦圖|時間軸|時程圖|架構圖|示意圖|圖表)")
+# 含「畫」但與畫圖無關的詞,先挖掉再判斷,免得「計畫」「畫面」被當成要畫圖
+_NOT_DRAW = re.compile(r"(計畫|企畫|畫面|動畫|漫畫|筆畫|畫質|畫素)")
+# 沒提到圖的名詞也算在要圖的說法(接續上一張時很常見)。
+# 刻意只收「張」不收「個」:張是圖片的量詞,「再給我一個重點」不該觸發。
+_WANT_MORE = re.compile(r"(視覺化|再(來|畫|給我)?一?張|換一?張|另一?張)")
+# 只是在問既有的那張圖,不是要新的
+_ASK_ABOUT = re.compile(r"(是什麼|什麼意思|怎麼看|怎麼解讀|看不懂|哪一步|第幾步)")
+# 宣稱畫好了的說法
+_CLAIM_WORD = re.compile(r"(已|幫你|幫您|為您|完成|好了|畫好|畫出|做好|生成|產生|附上|顯示在|呈現|如下)")
+# 「無法畫成流程圖」這種否定句不是宣稱
+_CANNOT = re.compile(r"(無法|不能|沒辦法|失敗|不支援|抱歉|沒有足夠)")
+# 切句時保留句尾標點,才判斷得出那一句是不是問句
+_SENTENCE = re.compile(r"[^。\n！？!?；;]+[。\n！？!?；;]?")
+
 _KIND_WORDS = [("關係圖", "relation"), ("關聯圖", "relation"), ("心智圖", "mindmap"),
                ("腦圖", "mindmap"), ("時間軸", "timeline"), ("時程", "timeline"),
                ("流程圖", "flow")]
+
+
+def _wants_diagram(text: str) -> bool:
+    """使用者這句是不是真的在要一張圖。"""
+    t = _NOT_DRAW.sub("", text or "")
+    if _ASK_ABOUT.search(t) and not _WANT_MORE.search(t):
+        return False
+    return bool(_DIAGRAM_NOUN.search(t) or _WANT_MORE.search(t))
+
+
+def _claimed_drawn(text: str) -> bool:
+    """助理是不是宣稱畫好了。
+
+    一句一句看:同一句裡要同時有圖的名詞和「畫好了」這類說法才算,
+    這樣「剛剛那張流程圖的第三步是…」只是提到圖,不會被當成宣稱。
+    名詞在前(「關係圖畫好了!」)或在後(「已畫成關係圖」)都算 —— 舊版寫死了
+    「宣稱詞必須在名詞之前」,漏掉前者。
+    """
+    for sent in _SENTENCE.findall(text or ""):
+        if not _DIAGRAM_NOUN.search(sent) or _CANNOT.search(sent):
+            continue
+        if sent.rstrip().endswith(("?", "？")):   # 問句不是宣稱
+            continue
+        if _CLAIM_WORD.search(sent):
+            return True
+    return False
 
 
 def _guess_kind(*texts: str) -> str:
@@ -171,20 +212,37 @@ def _guess_kind(*texts: str) -> str:
     return "flow"
 
 
-async def _resolve_mid(user: str, default_mid: str | None) -> str:
+async def _resolve_mid(user: str, default_mid: str | None,
+                       texts: tuple[str, ...] = ()) -> str:
+    """要畫哪一場:目前這場 → 對話裡最近提到標題的那場 → 最新一場。
+
+    中間那層是給「AI 助理」分頁用的 —— 那裡沒有 meeting_id,但使用者常常
+    先問完某場會議才說「畫成流程圖」,直接取最新一場會畫錯會議。
+    """
     if default_mid:
         return default_mid
     ms = await db.list_meetings(user)
-    return ms[0]["id"] if ms else ""
+    if not ms:
+        return ""
+    blob = "\n".join(t for t in texts if t)
+    hits = [m for m in ms if (m.get("title") or "") and m["title"] in blob]
+    # 標題互相包含時只留長的:提到「產品週會」不該被當成「週會」
+    hits = [m for m in hits
+            if not any(o is not m and m["title"] != o["title"] and m["title"] in o["title"]
+                       for o in hits)]
+    if hits:   # 同一輪提到多場就取最後提到的那場
+        return max(hits, key=lambda m: blob.rfind(m["title"]))["id"]
+    return ms[0]["id"]
 
 
-async def _event_from_code(code: str, user: str, default_mid: str | None) -> dict | None:
+async def _event_from_code(code: str, user: str, default_mid: str | None,
+                           texts: tuple[str, ...] = ()) -> dict | None:
     """模型自己寫在回答裡的 Mermaid —— 語法過得了就直接當成圖送出去。"""
     kind = diagram.kind_of(code)
     if diagram.validate(code, kind):
         return None
     return {"type": "diagram", "id": uuid4().hex[:12],
-            "meeting_id": await _resolve_mid(user, default_mid),
+            "meeting_id": await _resolve_mid(user, default_mid, texts),
             "kind": kind, "code": code, "source": "inline"}
 
 
@@ -222,6 +280,8 @@ async def assistant_chat(req: AssistantReq, user: str = Depends(get_current_user
 
     last_user = next((m.get("content", "") for m in reversed(req.messages)
                       if m.get("role") == "user"), "")
+    # 依序排列的對話文字,給 _resolve_mid 找「最近提到哪一場會議的標題」
+    convo = tuple(m.get("content", "") or "" for m in req.messages)
 
     async def gen():
         drew = False    # 這次請求有沒有真的送出圖
@@ -240,7 +300,7 @@ async def assistant_chat(req: AssistantReq, user: str = Depends(get_current_user
                             said += piece
                             yield _sse({"delta": piece})
                         else:   # 模型自己寫的 Mermaid:攔下來當圖,不要讓原始碼流出去
-                            d = await _event_from_code(piece, user, req.meeting_id)
+                            d = await _event_from_code(piece, user, req.meeting_id, convo)
                             if d:
                                 drew = True
                                 yield _sse(d)
@@ -263,7 +323,7 @@ async def assistant_chat(req: AssistantReq, user: str = Depends(get_current_user
                 for c in calls:
                     events: list = []
                     result = await _run_tool(c["name"], c["arguments"], user, events,
-                                             default_mid=req.meeting_id)
+                                             default_mid=req.meeting_id, texts=convo)
                     messages.append(llm.tool_result_msg(c, result))
                     for ev in events:       # 圖表等附加內容,獨立事件直接送給 App
                         drew = drew or ev.get("type") == "diagram"
@@ -271,14 +331,18 @@ async def assistant_chat(req: AssistantReq, user: str = Depends(get_current_user
             else:
                 yield _sse({"delta": "\n(已達工具呼叫上限)"})   # 迴圈用盡仍沒收斂
 
-            # 模型說「已經畫好了」卻沒真的畫 —— 補畫一張,不然 App 只會收到一句空話
-            if not drew and _CLAIMED.search(said):
+            # 模型說「已經畫好了」卻沒真的畫 —— 補畫一張,不然 App 只會收到一句空話。
+            # 兩個條件都要成立(使用者真的在要圖 + 助理宣稱畫好了),少一個就不補。
+            if not drew and _wants_diagram(last_user) and _claimed_drawn(said):
                 events: list = []
                 args = json.dumps({"kind": _guess_kind(last_user, said)})
-                await _run_tool("draw_meeting_diagram", args, user, events,
-                                default_mid=req.meeting_id)
+                why = await _run_tool("draw_meeting_diagram", args, user, events,
+                                      default_mid=req.meeting_id, texts=convo)
                 for ev in events:
+                    drew = True
                     yield _sse(ev)
+                if not drew:   # 補畫也失敗:寧可說明白,也不要留下一句「畫好了」卻沒有圖
+                    yield _sse({"delta": f"\n\n(圖沒有畫出來:{why})"})
         except Exception as ex:
             yield _sse({"error": str(ex)})
         finally:

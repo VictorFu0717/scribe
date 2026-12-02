@@ -1,0 +1,2 @@
+# 開發用相依(正式執行不需要)。安裝:pip install -r requirements-dev.txt
+pytest==9.2.0
