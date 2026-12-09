@@ -703,14 +703,15 @@ curl -X PATCH localhost:8005/meetings/$MID -H 'Content-Type: application/json' \
 實測「chat 端點 + 空 system」與 transcriptions 幾乎完全相同，所以沒熱詞時留在原路徑，
 不動既有行為。
 
-**預覽（Fun-ASR-Nano）** —— 熱詞塞進 `generate()` 的 `prompt` 參數，那是這個
-LLM-based ASR 唯一吃得到的文字槽。
+**預覽（Fun-ASR-Nano）** —— 熱詞直接交給 `generate(hotwords=...)`，由 funasr 自己組進
+prompt（`fun_asr_nano/inference_vllm.py` 的 `_build_prompt_text`）：有熱詞時它會加一段
+「**上下文資訊：** 熱詞列表：[...]」。
 
-> ⚠️ 2026-12 修正：`NANO_HOTWORDS` 以前是**空轉**的。舊程式把它當 `hotwords=` 傳給
-> funasr，但 `FunASRNanoVLLM.generate()` 的簽名裡根本沒有 `hotwords`（也沒有
-> `language`），兩個都掉進 `**kwargs` 被丟掉。`config.NANO_LANG` **目前仍然沒有用到**。
+> ⚠️ **不要自己傳 `prompt=`。** `generate()` 的簽名是
+> `(inputs, hotwords, language, itn, max_new_tokens, ...)` —— 沒有 `prompt`，
+> 自組的字串會掉進 `**kwargs` 被丟掉，而且看不出任何錯誤，只會「熱詞沒效果」。
 
-預覽這條路的效果**還沒量過** —— `eval/asr_hotwords` 只涵蓋定稿。
+預覽這條路的**量化效果還沒測** —— `eval/asr_hotwords` 只涵蓋定稿。
 
 ## 測試工具
 

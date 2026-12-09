@@ -13,10 +13,8 @@ Qwen3-ASR 原生的 context 位置是 **system message**(`qwen_asr/inference/qwe
 
 這組測試就是用來回答「改過去值不值得」。
 
-> 順帶一提:`app/config.py` 的 `NANO_HOTWORDS` 目前是**空轉的**。
-> `app/nano_asr.py` 把它當 kwarg 傳給 funasr,但 `FunASRNanoVLLM.generate()`
-> 的簽名裡沒有 `hotwords`(也沒有 `language`),兩個都掉進 `**kwargs` 被丟掉。
-> 預覽那條要餵熱詞,得改用它真正吃的 `prompt=` 參數。
+> 這組只涵蓋**定稿**。即時預覽(Fun-ASR-Nano)走的是另一條路 ——
+> `generate(hotwords=...)`,由 funasr 自己組進 prompt —— 效果還沒量過。
 
 ## 怎麼跑
 

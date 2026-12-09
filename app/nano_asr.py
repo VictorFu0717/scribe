@@ -140,31 +140,26 @@ async def warmup():
         await preview(np.zeros(config.SAMPLE_RATE, np.float32))   # 觸發 CUDA graph / 編譯
 
 
-# funasr 內建的指令 prompt。照抄 FunASRNanoVLLM.generate() 的預設值 —— 沒有熱詞時
-# 我們**不傳** prompt,讓它用自己的預設,避免動到既有行為。
-_NANO_BASE_PROMPT = "转录以下音频内容"
+def _resolve_hotwords(hotwords) -> list[str] | None:
+    """這次解碼要用的熱詞。None = 沿用 config.NANO_HOTWORDS(全域預設)。
 
-
-def _nano_prompt(hotwords) -> str | None:
-    """熱詞 → 指令 prompt;沒有熱詞回 None(= 不傳,沿用 funasr 預設)。
-
-    為什麼塞進 prompt:Fun-ASR-Nano 是 LLM-based ASR,prompt 是它唯一吃得到的文字槽
-    (generate() 的簽名只有 prompt/max_new_tokens/取樣參數)。以前這裡傳的
-    hotwords= 和 language= 都掉進 **kwargs 被丟掉,等於沒設。
-
-    註:config.NANO_LANG 目前仍然沒有用到。要讓它生效只能一併塞進這個 prompt,
-    但那會改到「沒有熱詞」時的預設行為,而那個影響還沒量過 —— 先不動。
+    回傳 None 表示不帶熱詞 —— funasr 的 _build_prompt_text() 對空清單會整段省略
+    「上下文資訊」區塊,等於回到沒有熱詞的 prompt。
     """
-    ws = [str(w).strip() for w in (hotwords or []) if str(w).strip()]
-    if not ws:
-        return None
-    return f"{_NANO_BASE_PROMPT}。可能出现的专有名词:{'、'.join(ws)}"
+    ws = config.NANO_HOTWORDS if hotwords is None else hotwords
+    ws = [str(w).strip() for w in (ws or []) if str(w).strip()]
+    return ws or None
 
 
 async def preview(audio: np.ndarray, hotwords=None) -> str | None:
     """重解整個視窗 → 預覽文字。不可用或失敗回 None(呼叫端退回 paraformer)。
 
     hotwords:這場會議的熱詞。None = 沿用 config.NANO_HOTWORDS(全域預設)。
+
+    熱詞與語言都由 funasr 自己組進 prompt(見 fun_asr_nano/inference_vllm.py 的
+    _build_prompt_text):有熱詞時它會加一段「**上下文資訊:** 熱詞列表:[...]」。
+    所以這裡**只傳 hotwords/language,不要自己傳 prompt** —— generate() 的簽名裡
+    沒有 prompt,自組的字串會掉進 **kwargs 被丟掉,等於沒設。
     """
     if not enabled() or audio is None or audio.size == 0:
         return None
@@ -173,14 +168,14 @@ async def preview(audio: np.ndarray, hotwords=None) -> str | None:
         return None
     import torch
 
-    prompt = _nano_prompt(config.NANO_HOTWORDS if hotwords is None else hotwords)
+    ws = _resolve_hotwords(hotwords)
 
     def _run():
-        kw = {} if prompt is None else {"prompt": prompt}
         r = eng.generate(
             inputs=[torch.from_numpy(np.ascontiguousarray(audio)).float()],
+            language=config.NANO_LANG,
+            hotwords=ws,
             max_new_tokens=config.NANO_MAX_TOKENS,
-            **kw,
         )
         return _clean(r[0]["text"] if r else "")
 

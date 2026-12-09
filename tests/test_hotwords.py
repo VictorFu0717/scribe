@@ -98,19 +98,30 @@ def test_context_沒有熱詞時回空字串(ws):
     assert hotword_context(ws) == ""
 
 
-# --- nano 的 prompt ---
-@pytest.mark.parametrize("ws", [None, [], ["", "   "]])
-def test_nano_prompt_沒有熱詞時回_None(ws):
-    # None = 不傳 prompt,沿用 funasr 預設,不動既有行為
-    assert nano_asr._nano_prompt(ws) is None
+# --- nano 的熱詞解析 ---
+def test_nano_沿用全域預設(monkeypatch):
+    monkeypatch.setattr(nano_asr.config, "NANO_HOTWORDS", ["預設詞"])
+    assert nano_asr._resolve_hotwords(None) == ["預設詞"]
 
 
-def test_nano_prompt_帶熱詞():
-    p = nano_asr._nano_prompt(["社家署", "心口司"])
-    assert p is not None
-    assert p.startswith(nano_asr._NANO_BASE_PROMPT)   # 基底指令要留著
-    assert "社家署、心口司" in p
+def test_nano_這場的熱詞蓋過全域(monkeypatch):
+    monkeypatch.setattr(nano_asr.config, "NANO_HOTWORDS", ["預設詞"])
+    assert nano_asr._resolve_hotwords(["本場詞"]) == ["本場詞"]
 
 
-def test_nano_prompt_過濾空白詞():
-    assert nano_asr._nano_prompt(["社家署", "", "  ", "心口司"]).endswith("社家署、心口司")
+def test_nano_明確給空清單等於不帶熱詞(monkeypatch):
+    # 傳 [] 是「這場不要熱詞」,不該被全域預設補回來
+    monkeypatch.setattr(nano_asr.config, "NANO_HOTWORDS", ["預設詞"])
+    assert nano_asr._resolve_hotwords([]) is None
+
+
+@pytest.mark.parametrize("ws", [[], ["", "   "]])
+def test_nano_沒有熱詞時回_None(ws, monkeypatch):
+    # funasr 對 None/空清單會省略整段「上下文資訊」,等於回到原本的 prompt
+    monkeypatch.setattr(nano_asr.config, "NANO_HOTWORDS", [])
+    assert nano_asr._resolve_hotwords(ws) is None
+
+
+def test_nano_過濾空白詞(monkeypatch):
+    monkeypatch.setattr(nano_asr.config, "NANO_HOTWORDS", [])
+    assert nano_asr._resolve_hotwords(["社家署", "", "  ", " 心口司 "]) == ["社家署", "心口司"]

@@ -52,10 +52,6 @@ NANO_MAX_TOKENS = int(os.getenv("NANO_MAX_TOKENS", "200"))
 # 預覽的預設熱詞(context biasing):公司術語、人名、專案代號。逗號分隔。
 # 這只是「沒有會議層/使用者層熱詞時」的退路;正常情況熱詞來自 DB(見 db.asr_context),
 # 每場會議可以不一樣。
-#
-# ⚠️ 2026-12 修正:這個值以前是**空轉**的。舊程式把它當 hotwords= 傳給 funasr,
-# 但 FunASRNanoVLLM.generate() 的簽名裡根本沒有 hotwords(也沒有 language),
-# 兩個都掉進 **kwargs 被丟掉。nano 唯一吃得到的文字槽是 prompt=,現在改接那裡。
 NANO_HOTWORDS = [w.strip() for w in os.getenv("NANO_HOTWORDS", "").split(",") if w.strip()]
 # 兩次預覽更新的最小間隔(ms)。0 = 每個 chunk 都更新(最即時)。
 # 視窗長時每次要 ~150-300ms,調大可省 GPU,代價是預覽更新變慢。
