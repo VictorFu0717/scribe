@@ -5,6 +5,9 @@ import os
 VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://localhost:9000/v1")
 VLLM_API_KEY = os.getenv("VLLM_API_KEY", "EMPTY")
 QWEN_MODEL = os.getenv("QWEN_MODEL", "Qwen/Qwen3-ASR-1.7B")
+# 帶熱詞時走 chat 端點,得自己給上限。一段 VAD 最長 MAX_SEG_SEC(20s),256 token 綽綽有餘;
+# 給太大反而讓「模型繞圈」的壞情況跑更久才停。
+QWEN_MAX_TOKENS = int(os.getenv("QWEN_MAX_TOKENS", "256"))
 
 # --- 本地 ASR 模型 ---
 STREAM_MODEL = os.getenv("STREAM_MODEL", "paraformer-zh-streaming")
@@ -46,7 +49,13 @@ NANO_GPU_FRAC = float(os.getenv("NANO_GPU_FRAC", "0.10"))
 NANO_MAX_LEN = int(os.getenv("NANO_MAX_LEN", "2048"))
 NANO_LANG = os.getenv("NANO_LANG", "中文")      # 夾雜英文照樣轉得出來,這只是提示
 NANO_MAX_TOKENS = int(os.getenv("NANO_MAX_TOKENS", "200"))
-# 熱詞(context biasing):公司術語、人名、專案代號。逗號分隔。
+# 預覽的預設熱詞(context biasing):公司術語、人名、專案代號。逗號分隔。
+# 這只是「沒有會議層/使用者層熱詞時」的退路;正常情況熱詞來自 DB(見 db.asr_context),
+# 每場會議可以不一樣。
+#
+# ⚠️ 2026-12 修正:這個值以前是**空轉**的。舊程式把它當 hotwords= 傳給 funasr,
+# 但 FunASRNanoVLLM.generate() 的簽名裡根本沒有 hotwords(也沒有 language),
+# 兩個都掉進 **kwargs 被丟掉。nano 唯一吃得到的文字槽是 prompt=,現在改接那裡。
 NANO_HOTWORDS = [w.strip() for w in os.getenv("NANO_HOTWORDS", "").split(",") if w.strip()]
 # 兩次預覽更新的最小間隔(ms)。0 = 每個 chunk 都更新(最即時)。
 # 視窗長時每次要 ~150-300ms,調大可省 GPU,代價是預覽更新變慢。

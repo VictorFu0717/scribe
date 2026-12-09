@@ -140,8 +140,32 @@ async def warmup():
         await preview(np.zeros(config.SAMPLE_RATE, np.float32))   # 觸發 CUDA graph / 編譯
 
 
-async def preview(audio: np.ndarray) -> str | None:
-    """重解整個視窗 → 預覽文字。不可用或失敗回 None(呼叫端退回 paraformer)。"""
+# funasr 內建的指令 prompt。照抄 FunASRNanoVLLM.generate() 的預設值 —— 沒有熱詞時
+# 我們**不傳** prompt,讓它用自己的預設,避免動到既有行為。
+_NANO_BASE_PROMPT = "转录以下音频内容"
+
+
+def _nano_prompt(hotwords) -> str | None:
+    """熱詞 → 指令 prompt;沒有熱詞回 None(= 不傳,沿用 funasr 預設)。
+
+    為什麼塞進 prompt:Fun-ASR-Nano 是 LLM-based ASR,prompt 是它唯一吃得到的文字槽
+    (generate() 的簽名只有 prompt/max_new_tokens/取樣參數)。以前這裡傳的
+    hotwords= 和 language= 都掉進 **kwargs 被丟掉,等於沒設。
+
+    註:config.NANO_LANG 目前仍然沒有用到。要讓它生效只能一併塞進這個 prompt,
+    但那會改到「沒有熱詞」時的預設行為,而那個影響還沒量過 —— 先不動。
+    """
+    ws = [str(w).strip() for w in (hotwords or []) if str(w).strip()]
+    if not ws:
+        return None
+    return f"{_NANO_BASE_PROMPT}。可能出现的专有名词:{'、'.join(ws)}"
+
+
+async def preview(audio: np.ndarray, hotwords=None) -> str | None:
+    """重解整個視窗 → 預覽文字。不可用或失敗回 None(呼叫端退回 paraformer)。
+
+    hotwords:這場會議的熱詞。None = 沿用 config.NANO_HOTWORDS(全域預設)。
+    """
     if not enabled() or audio is None or audio.size == 0:
         return None
     eng = await _get()
@@ -149,12 +173,14 @@ async def preview(audio: np.ndarray) -> str | None:
         return None
     import torch
 
+    prompt = _nano_prompt(config.NANO_HOTWORDS if hotwords is None else hotwords)
+
     def _run():
+        kw = {} if prompt is None else {"prompt": prompt}
         r = eng.generate(
             inputs=[torch.from_numpy(np.ascontiguousarray(audio)).float()],
-            language=config.NANO_LANG,
-            hotwords=config.NANO_HOTWORDS or None,
             max_new_tokens=config.NANO_MAX_TOKENS,
+            **kw,
         )
         return _clean(r[0]["text"] if r else "")
 

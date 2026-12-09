@@ -70,6 +70,10 @@ async def ws_asr(ws: WebSocket):
     # ② 儲存關聯 / 時間軸
     meeting_id = None
     user_id = _uid0 or config.DEFAULT_USER
+    # 熱詞(ASR context biasing):收到 config 指定 meeting_id 時才讀得到 —— 在那之前
+    # 的音訊沒有熱詞可用,這是刻意的:App 本來就會先送 config 再送音訊。
+    hot_words: list = []        # 給 nano 預覽(走 prompt)
+    asr_ctx = ""                # 給 Qwen 定稿(走 system message)
     elapsed_ms = 0.0                    # 整場已處理音訊(ms)
     seg_start_ms = 0.0                  # 目前這句開始時間
     seg_base = 0                        # 此會議 DB 既有段數(逐句寫入/reconnect-continue 的起點)
@@ -120,7 +124,7 @@ async def ws_asr(ws: WebSocket):
                 idx, seg = item
                 try:
                     try:
-                        text = await models.finalize_qwen(seg)
+                        text = await models.finalize_qwen(seg, asr_ctx)
                         if text:
                             segments[idx]["text"] = text
                     except Exception as e:
@@ -302,7 +306,8 @@ async def ws_asr(ws: WebSocket):
                 nonlocal_ok = (config.NANO_MIN_MS <= 0
                                or elapsed_ms - last_nano_ms >= config.NANO_MIN_MS)
                 if seg_samples and (nonlocal_ok or is_final):
-                    txt = await nano_asr.preview(np.concatenate(seg_samples))
+                    txt = await nano_asr.preview(np.concatenate(seg_samples),
+                                                 hotwords=hot_words or None)
                     last_nano_ms = elapsed_ms
                     if txt is not None:
                         cur_preview = txt
@@ -383,6 +388,12 @@ async def ws_asr(ws: WebSocket):
                         active = True
                     if config.AUTH_MODE == "jwt" and ctrl.get("user_id") and not config.AUTH_REQUIRED:
                         user_id = ctrl["user_id"]              # 開發期才允許直接指定
+                    # 身分與 meeting_id 都定了才讀熱詞 —— user_id 在上面可能被
+                    # config 的 token/user_id 覆寫,早讀會拿到別人的設定。
+                    hot_words = await db.merge_hotwords_for(user_id, meeting_id)
+                    asr_ctx = db.hotword_context(hot_words)
+                    if hot_words:
+                        print(f"[ws] {meeting_id or '(未存檔)'} 熱詞 {len(hot_words)} 個")
                     if "diarization" in ctrl:
                         diarize_on = bool(ctrl["diarization"])
                         if diarize_on:

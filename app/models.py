@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import re
 
@@ -181,16 +182,42 @@ def normalize_segment(seg: np.ndarray) -> np.ndarray:
     return out
 
 
-async def finalize_qwen(seg: np.ndarray) -> str:
-    """一段音訊 → Qwen3-ASR 高準定稿(async,可併發)。送出前做音量正規化。"""
-    seg = normalize_segment(seg)
+def _wav_bytes(seg: np.ndarray) -> bytes:
     bio = io.BytesIO()
     sf.write(bio, seg, config.SAMPLE_RATE, format="WAV", subtype="PCM_16")
-    kwargs = {"model": config.QWEN_MODEL, "file": ("seg.wav", bio.getvalue(), "audio/wav")}
-    if config.ASR_LANG:
-        kwargs["language"] = config.ASR_LANG
-    resp = await _oai.audio.transcriptions.create(**kwargs)
-    return clean_qwen(getattr(resp, "text", "") or "")
+    return bio.getvalue()
+
+
+async def finalize_qwen(seg: np.ndarray, context: str = "") -> str:
+    """一段音訊 → Qwen3-ASR 高準定稿(async,可併發)。送出前做音量正規化。
+
+    context 是這場會議的熱詞字串(見 db.asr_context)。有熱詞時走 chat 端點,沒有就
+    維持原本的 transcriptions 端點 —— **不是**為了相容,而是因為兩條路非走不可:
+
+      Qwen3-ASR 原生的 context 位置是 system message,但 /v1/audio/transcriptions
+      餵不進去。qwen-asr 的 get_generation_prompt() 收了 request_prompt 卻從頭到尾
+      沒用它,組出來的 prompt 連 system role 都沒有。所以熱詞只能走 chat 端點。
+
+    實測(eval/asr_hotwords):術語命中 47%→90%、CER 10.2%→4.1%,誤插入 0,
+    延遲沒有差別。而「chat 端點 + 空 system」與 transcriptions 幾乎完全相同,
+    代表增益來自 context 內容而非換端點 —— 所以沒熱詞時留在原路徑,不動既有行為。
+    """
+    seg = normalize_segment(seg)
+    wav = _wav_bytes(seg)
+    if not context:
+        kwargs = {"model": config.QWEN_MODEL, "file": ("seg.wav", wav, "audio/wav")}
+        if config.ASR_LANG:
+            kwargs["language"] = config.ASR_LANG
+        resp = await _oai.audio.transcriptions.create(**kwargs)
+        return clean_qwen(getattr(resp, "text", "") or "")
+
+    url = "data:audio/wav;base64," + base64.b64encode(wav).decode()
+    resp = await _oai.chat.completions.create(
+        model=config.QWEN_MODEL, temperature=0, max_tokens=config.QWEN_MAX_TOKENS,
+        messages=[{"role": "system", "content": context},
+                  {"role": "user",
+                   "content": [{"type": "audio_url", "audio_url": {"url": url}}]}])
+    return clean_qwen(resp.choices[0].message.content or "")
 
 
 async def get_spk_model():

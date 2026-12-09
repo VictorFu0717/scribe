@@ -98,6 +98,10 @@ def _split_long(audio: np.ndarray, spans: list, max_ms: int) -> list:
 async def _process(mid: str, user: str, audio: np.ndarray, diarize: bool):
     """背景:VAD → 併發定稿 → (可選)語者分群 → 寫入儲存 → 建向量索引。"""
     try:
+        # 熱詞(使用者層 + 會議層)。整批共用同一份,所以只讀一次。
+        asr_ctx = await db.asr_context(user, mid)
+        if asr_ctx:
+            print(f"[upload] {mid} 帶熱詞定稿({asr_ctx.count('、') + 1} 個)")
         # 語者時間軸要先算:A2 用它來「切段」,A1 只用它「貼標籤」
         timeline = await pyannote_diar.diarize(audio) if (diarize and pyannote_diar.enabled()) else None
 
@@ -140,7 +144,7 @@ async def _process(mid: str, user: str, audio: np.ndarray, diarize: bool):
                 return ""
             async with sem:
                 try:
-                    return await models.finalize_qwen(clip)
+                    return await models.finalize_qwen(clip, asr_ctx)
                 except Exception as e:
                     fails.append(str(e))             # 逾時/失敗:略過該段,不讓整批上傳失敗
                     return ""

@@ -408,7 +408,8 @@ body: {"transcript":"逐字稿全文","question":"問題","history":[{"role","co
 
 | 端點 | 說明 |
 |------|------|
-| `POST /meetings` | 建會議（App 開始錄音時），body `{"title"}` → 回 meeting（`status:"recording"`）|
+| `POST /meetings` | 建會議（App 開始錄音時），body `{"title","tags","hotwords"}` → 回 meeting（`status:"recording"`）|
+| `PATCH /meetings/{id}` | 更新標題／標籤／熱詞（都是整組覆寫；沒帶的欄位不動）|
 | `GET /meetings` | 列出使用者的會議 → `{"items":[...]}` |
 | `GET /meetings/{id}` | 單一會議 metadata |
 | `DELETE /meetings/{id}` | 刪除（連帶逐字稿/摘要）→ 204 |
@@ -454,7 +455,8 @@ body: {"language":"zh-Hant"}   (可省略)
 ```
 POST /auth/register  {"username","password"}       → {access_token,token_type,expires_in,user_id,username}
 POST /auth/token     form: username=&password=     → 同上(OAuth2 標準)
-GET  /auth/me        Authorization: Bearer <jwt>   → 目前使用者
+GET  /auth/me        Authorization: Bearer <jwt>   → 目前使用者(含 hotwords)
+PUT  /auth/me/hotwords  {"hotwords":[...]}          → 使用者層熱詞(整組覆寫)
 ```
 - 端點以 `Authorization: Bearer <jwt>` 認身分；WS 可用 `?token=`／`Authorization` header／`config` 訊息帶 `token`。
 - `AUTH_REQUIRED=1` 強制 token（否則 401）；`=0`（開發）沒帶退回 `X-User-Id`／`DEFAULT_USER`，且 `/auth/token` 未知帳號自動註冊。
@@ -523,7 +525,8 @@ GET /meetings/{id}/translation?target=en  → {"target","text"}   (未翻過回 
 | `STREAM_MODEL` / `VAD_MODEL` | `paraformer-zh-streaming` / `fsmn-vad` | 預覽 / 斷句模型 |
 | `STREAM_BACKEND` | `nano` | 即時預覽後端：`nano` / `paraformer`（見下節）|
 | `NANO_GPU_FRAC` | `0.10` | nano 的 vLLM 顯存配額，**佔總顯存的比例**（96GB 卡 ≈ 9.6GB）|
-| `NANO_HOTWORDS` | *(空)* | 熱詞／context biasing，逗號分隔（公司術語、人名、專案代號）|
+| `NANO_HOTWORDS` | *(空)* | 預覽的**預設**熱詞，逗號分隔。只是沒有 DB 熱詞時的退路；正常情況熱詞來自 API（見「熱詞」一節）|
+| `QWEN_MAX_TOKENS` | `256` | 帶熱詞定稿時走 chat 端點的生成上限 |
 | `NANO_MIN_MS` | `0` | 兩次預覽更新的最小間隔；`0` = 每個 chunk 都更新 |
 | `FUNASR_HUB` | `hf` | FunASR 下載來源（`hf`/`ms`）|
 | `ASR_TRADITIONAL` | `1` | 簡→繁台灣用語轉換 |
@@ -622,7 +625,7 @@ CUDA graph），KV cache 需求極小（一個請求約 450 token：20s 音訊 e
 
 ```bash
 python main.py                                   # 預設就是 nano
-NANO_HOTWORDS=長照,健保署,衛福部 python main.py    # 帶熱詞
+NANO_HOTWORDS=長照,健保署,衛福部 python main.py    # 全域預設熱詞(平常改用 API 設定)
 STREAM_BACKEND=paraformer python main.py         # 切回舊的輕量預覽
 ```
 
@@ -649,6 +652,65 @@ STREAM_BACKEND=paraformer python main.py         # 切回舊的輕量預覽
 - Ollama 若回應慢多半是 **36B 模型被踢出重載**（非 thinking）→ 設 `OLLAMA_KEEP_ALIVE=-1` 常駐。
 
 ---
+
+## 熱詞（ASR context biasing）
+
+把專有名詞先告訴模型，辨識會準很多。實測術語命中 **47% → 90%**、CER **10.2% → 4.1%**
+（語料與方法見 `eval/asr_hotwords/`）。
+
+### 兩層，合併後送模型
+
+| 層 | 放什麼 | 端點 |
+|---|---|---|
+| 使用者層 | 跨會議通用：部門簡稱、常出現的人名 | `PUT /auth/me/hotwords` |
+| 會議層 | 本場專屬：專案代號、與會者 | `POST /meetings`、`PATCH /meetings/{id}` |
+
+兩層合併後一起送。同一個詞兩邊都有時，**以會議層的寫法為準**（使用者在這場特地打的，
+意圖比沿用下來的預設更明確）。
+
+```bash
+# 使用者層(整組覆寫)
+curl -X PUT localhost:8005/auth/me/hotwords -H 'Content-Type: application/json' \
+     -H "Authorization: Bearer $TOKEN" -d '{"hotwords":["衛福部","社家署","心口司"]}'
+
+# 會議層(整組覆寫;空陣列 = 清空)
+curl -X PATCH localhost:8005/meetings/$MID -H 'Content-Type: application/json' \
+     -H "Authorization: Bearer $TOKEN" -d '{"hotwords":["鵬程專案","林昱廷"]}'
+```
+
+熱詞會跟著會議一起回傳（`GET /meetings/{id}` 的 `hotwords` 欄位），`GET /auth/me`
+則帶使用者層的那份。
+
+### 限制與注意事項
+
+- **只影響之後錄進來的音訊。** 已經定稿的段落不會回頭重跑。ws 連線是在收到
+  `config` 訊息時讀熱詞，所以錄音中途改設定對這一場無效，要下一場才生效。
+- 單一詞上限 40 字、總數上限 200 個。超過的截斷/丟棄，不會報錯。
+- **表大一點不用怕。** 實測灌到 80 個、且混入與內容發音相近的誘餌詞，誤插入仍是 0、
+  CER 只升 0.4 個百分點。不必為了精簡而逼使用者每場重設通用術語。
+- 救不回來的主要是罕見人名（實測 `陳瑀蕎` 仍被聽成「陈宇桥」）。
+- 實測是在 **TTS 合成語音**上做的，證明機制有效，但不能拿來預測真實會議的改善幅度。
+
+### 兩條路徑的實作差異
+
+**定稿（Qwen3-ASR）** —— 有熱詞時走 `/v1/chat/completions`，熱詞放 system message；
+沒熱詞時維持原本的 `/v1/audio/transcriptions`。不是為了相容，是因為非這樣不可：
+
+> Qwen3-ASR 原生的 context 位置是 system message，但 `/v1/audio/transcriptions`
+> 餵不進去 —— qwen-asr 的 `get_generation_prompt()` 收了 `request_prompt` 卻從頭到尾
+> 沒用它，組出來的 prompt 連 system role 都沒有。
+
+實測「chat 端點 + 空 system」與 transcriptions 幾乎完全相同，所以沒熱詞時留在原路徑，
+不動既有行為。
+
+**預覽（Fun-ASR-Nano）** —— 熱詞塞進 `generate()` 的 `prompt` 參數，那是這個
+LLM-based ASR 唯一吃得到的文字槽。
+
+> ⚠️ 2026-12 修正：`NANO_HOTWORDS` 以前是**空轉**的。舊程式把它當 `hotwords=` 傳給
+> funasr，但 `FunASRNanoVLLM.generate()` 的簽名裡根本沒有 `hotwords`（也沒有
+> `language`），兩個都掉進 `**kwargs` 被丟掉。`config.NANO_LANG` **目前仍然沒有用到**。
+
+預覽這條路的效果**還沒量過** —— `eval/asr_hotwords` 只涵蓋定稿。
 
 ## 測試工具
 
@@ -891,7 +953,8 @@ HF_HUB_OFFLINE=1 .venv/bin/python -c "from app import pyannote_diar; print(pyann
 - [x] 摘要進向量庫（`chunks.type` 區分 transcript / summary）
 - [x] 會議圖表（agent 工具 `draw_meeting_diagram`，產 Mermaid 由 App 渲染）
 - [x] **會議標籤**（使用者自訂、選填、可多個；助理據此縮小 RAG 檢索範圍）
-- [x] 更新會議（`PATCH /meetings/{id}`：標題 / 標籤）
+- [x] 更新會議（`PATCH /meetings/{id}`：標題 / 標籤 / 熱詞）
+- [x] **熱詞 / context biasing**（使用者層 + 會議層；實測術語命中 47%→90%，見 `eval/asr_hotwords/`）
 - [ ] 帳號審核制 + admin 管理（產品化時;register→待審→核准）
 - [ ] diarization 指定人數（`speaker_count`；pyannote 原生支援 `num_speakers`，待接 API）
 - [ ] **CER 測試集**（3~5 段真實會議 + 人工黃金逐字稿）—— 所有「辨識準確度」改進的前提

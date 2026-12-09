@@ -50,7 +50,8 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS meetings(
                 id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT,
                 created_at TEXT, duration_sec INTEGER DEFAULT 0,
-                status TEXT DEFAULT 'recording', has_summary INTEGER DEFAULT 0
+                status TEXT DEFAULT 'recording', has_summary INTEGER DEFAULT 0,
+                hotwords TEXT DEFAULT ''        -- 本場專屬熱詞(JSON 陣列),見 norm_hotwords
             );
             CREATE TABLE IF NOT EXISTS transcript_segments(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL,
@@ -64,7 +65,8 @@ async def init_db():
                 PRIMARY KEY (meeting_id, target)
             );
             CREATE TABLE IF NOT EXISTS users(
-                id TEXT PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT, created_at TEXT
+                id TEXT PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT, created_at TEXT,
+                hotwords TEXT DEFAULT ''        -- 跨會議通用熱詞(JSON 陣列),與會議層合併後送 ASR
             );
             CREATE INDEX IF NOT EXISTS idx_meetings_user ON meetings(user_id, created_at);
             CREATE UNIQUE INDEX IF NOT EXISTS uniq_seg ON transcript_segments(meeting_id, seq);
@@ -81,11 +83,14 @@ async def init_db():
             CREATE INDEX IF NOT EXISTS idx_mtags_tag ON meeting_tags(tag);
             """
         )
-        # 既有 DB 補上 type 欄位(SQLite 的 ADD COLUMN 沒有 IF NOT EXISTS)
-        cur = await db.execute("PRAGMA table_info(chunks)")
-        if "type" not in {r[1] for r in await cur.fetchall()}:
-            await db.execute("ALTER TABLE chunks ADD COLUMN type TEXT DEFAULT 'transcript'")
-            print("[db] chunks 補上 type 欄位")
+        # 既有 DB 補上後來才加的欄位(SQLite 的 ADD COLUMN 沒有 IF NOT EXISTS)
+        for table, col, ddl in (("chunks", "type", "TEXT DEFAULT 'transcript'"),
+                                ("meetings", "hotwords", "TEXT DEFAULT ''"),
+                                ("users", "hotwords", "TEXT DEFAULT ''")):
+            cur = await db.execute(f"PRAGMA table_info({table})")
+            if col not in {r[1] for r in await cur.fetchall()}:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                print(f"[db] {table} 補上 {col} 欄位")
         await db.commit()
         # ⑥ RAG:sqlite-vec 向量表(user_id 分區,rowid = chunks.id)
         await db.enable_load_extension(True)
@@ -121,7 +126,70 @@ def _meeting_row(r, tags=None) -> dict:
         "duration_sec": r["duration_sec"], "status": r["status"],
         "has_summary": bool(r["has_summary"]), "audio_url": None,
         "tags": tags if tags is not None else [],
+        "hotwords": load_hotwords(r["hotwords"] if "hotwords" in r.keys() else ""),
     }
+
+
+# --- 熱詞(ASR context biasing)---
+# 為什麼不做成 meeting_tags 那樣的獨立表:熱詞只會「整組讀出來丟給 ASR」,
+# 不需要反查「哪些會議用過這個詞」,存 JSON 字串最省事。
+
+HOTWORD_MAX_LEN = 40        # 單一詞上限(再長就不是詞了,多半是貼錯整句)
+HOTWORD_MAX_N = 200         # 總數上限
+
+
+def norm_hotwords(words) -> list[str]:
+    """去空白、去空字串、去重(不分大小寫)、限長限量。保留使用者原本的寫法與順序。
+
+    和 norm_tags 的差別只有上限:熱詞表允許大很多。實測(eval/asr_hotwords)灌到
+    80 個、且混入與內容發音相近的誘餌詞,誤插入仍是 0、CER 只升 0.4 個百分點 ——
+    表大的代價很低,所以不必逼使用者精簡。
+    """
+    out, seen = [], set()
+    for w in (words or []):
+        if w is None or not isinstance(w, (str, int, float)):
+            continue                      # str(None) 會變成字串 "None",得先擋掉
+        w = str(w).strip()[:HOTWORD_MAX_LEN]
+        if w and w.lower() not in seen:
+            seen.add(w.lower())
+            out.append(w)
+    return out[:HOTWORD_MAX_N]
+
+
+def dump_hotwords(words) -> str:
+    """正規化後存成 JSON 字串。空清單存成空字串(欄位預設值,省掉 "[]" 這種雜訊)。"""
+    ws = norm_hotwords(words)
+    return json.dumps(ws, ensure_ascii=False) if ws else ""
+
+
+def load_hotwords(raw) -> list[str]:
+    """DB 欄位 → list。舊資料/髒資料一律當空清單,不讓它炸掉整個會議查詢。"""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return norm_hotwords(raw)
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    # 一定要是陣列。json.loads('"字串"') 會得到 str,直接丟進 norm_hotwords
+    # 會被逐字拆開(「字串」→ ["字","串"]);dict 則會變成拆出 key。
+    return norm_hotwords(parsed) if isinstance(parsed, (list, tuple)) else []
+
+
+def merge_hotwords(user_words, meeting_words) -> list[str]:
+    """使用者層(部門通用)+ 會議層(本場專屬)合併成一份送給 ASR。
+
+    會議層排前面:同一個詞兩邊都有時,以會議層的寫法為準(使用者在這場特地打的,
+    意圖比沿用下來的預設更明確)。
+    """
+    return norm_hotwords(list(meeting_words or []) + list(user_words or []))
+
+
+def hotword_context(words) -> str:
+    """熱詞清單 → 丟進 ASR system message 的字串。空清單回空字串(呼叫端據此決定走哪條路)。"""
+    ws = norm_hotwords(words)
+    return "、".join(ws) if ws else ""
 
 
 def norm_tags(tags) -> list[str]:
@@ -188,14 +256,19 @@ async def meetings_with_tags(user_id: str, tags) -> list[str]:
         return [r[0] for r in await cur.fetchall()]
 
 
-async def update_meeting(user_id: str, mid: str, title=None, tags=None) -> dict | None:
-    """更新會議(目前支援 title / tags);None = 該欄位不動。"""
+async def update_meeting(user_id: str, mid: str, title=None, tags=None,
+                         hotwords=None) -> dict | None:
+    """更新會議(title / tags / hotwords);None = 該欄位不動,空陣列 = 清空。"""
     if await get_meeting(user_id, mid) is None:
         return None
-    if title is not None:
+    if title is not None or hotwords is not None:
         async with aiosqlite.connect(config.DB_PATH) as db:
-            await db.execute("UPDATE meetings SET title=? WHERE id=?",
-                             (str(title).strip()[:200] or "未命名會議", mid))
+            if title is not None:
+                await db.execute("UPDATE meetings SET title=? WHERE id=?",
+                                 (str(title).strip()[:200] or "未命名會議", mid))
+            if hotwords is not None:
+                await db.execute("UPDATE meetings SET hotwords=? WHERE id=?",
+                                 (dump_hotwords(hotwords), mid))
             await db.commit()
     if tags is not None:
         await set_tags(user_id, mid, tags)
@@ -223,22 +296,66 @@ async def get_user_by_username(username: str) -> dict | None:
 async def get_user_by_id(user_id: str) -> dict | None:
     async with aiosqlite.connect(config.DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT id,username,created_at FROM users WHERE id=?", (user_id,))
+        cur = await db.execute(
+            "SELECT id,username,created_at,hotwords FROM users WHERE id=?", (user_id,))
         r = await cur.fetchone()
-        return dict(r) if r else None
+        if not r:
+            return None
+        u = dict(r)
+        u["hotwords"] = load_hotwords(u.get("hotwords"))
+        return u
 
 
 def new_user_id() -> str:
     return _new_id()
 
+async def get_user_hotwords(user_id: str) -> list[str]:
+    """使用者層(跨會議通用)熱詞。使用者不存在時回空清單 —— 開發期身分可能沒有 users 列。"""
+    async with aiosqlite.connect(config.DB_PATH) as db:
+        cur = await db.execute("SELECT hotwords FROM users WHERE id=?", (user_id,))
+        r = await cur.fetchone()
+        return load_hotwords(r[0]) if r else []
+
+
+async def set_user_hotwords(user_id: str, words) -> list[str]:
+    """整組覆寫使用者層熱詞,回寫入後的結果。"""
+    async with aiosqlite.connect(config.DB_PATH) as db:
+        await db.execute("UPDATE users SET hotwords=? WHERE id=?",
+                         (dump_hotwords(words), user_id))
+        await db.commit()
+    return await get_user_hotwords(user_id)
+
+
+async def merge_hotwords_for(user_id: str, mid: str | None) -> list[str]:
+    """這場會議實際要用的熱詞(使用者層 + 會議層合併)。
+
+    任何一邊查不到都不該讓錄音失敗 —— 熱詞是加分項,不是必要條件,
+    所以整段包起來,出錯就當沒有熱詞照常轉寫。
+    """
+    try:
+        user_words = await get_user_hotwords(user_id)
+        meeting_words = []
+        if mid:
+            m = await get_meeting(user_id, mid)
+            meeting_words = (m or {}).get("hotwords", [])
+        return merge_hotwords(user_words, meeting_words)
+    except Exception as e:
+        print(f"[db] 讀熱詞失敗,本場不帶熱詞: {e}")
+        return []
+
+
+async def asr_context(user_id: str, mid: str | None) -> str:
+    """merge_hotwords_for 的字串版,直接可當 ASR 的 system message。"""
+    return hotword_context(await merge_hotwords_for(user_id, mid))
+
 
 # ---- meetings ----
-async def create_meeting(user_id: str, title: str | None, tags=None) -> dict:
+async def create_meeting(user_id: str, title: str | None, tags=None, hotwords=None) -> dict:
     mid = _new_id()
     async with aiosqlite.connect(config.DB_PATH) as db:
         await db.execute(
-            "INSERT INTO meetings(id,user_id,title,created_at) VALUES(?,?,?,?)",
-            (mid, user_id, title or "未命名會議", _now()))
+            "INSERT INTO meetings(id,user_id,title,created_at,hotwords) VALUES(?,?,?,?,?)",
+            (mid, user_id, title or "未命名會議", _now(), dump_hotwords(hotwords)))
         for t in norm_tags(tags):
             await db.execute("INSERT OR IGNORE INTO meeting_tags(meeting_id,tag) VALUES(?,?)",
                              (mid, t))

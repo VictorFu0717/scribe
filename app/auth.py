@@ -145,4 +145,22 @@ async def token(form: OAuth2PasswordRequestForm = Depends()):
 @router.get("/auth/me")
 async def me(user_id: str = Depends(get_current_user)):
     u = await db.get_user_by_id(user_id)
-    return u or {"id": user_id, "username": None}
+    return u or {"id": user_id, "username": None, "hotwords": []}
+
+
+class HotwordsReq(BaseModel):
+    hotwords: list[str]
+
+
+@router.put("/auth/me/hotwords")
+async def set_my_hotwords(req: HotwordsReq, user_id: str = Depends(get_current_user)):
+    """使用者層熱詞:跨會議通用的術語(部門簡稱、常出現的人名)。整組覆寫。
+
+    會議層熱詞在 PATCH /meetings/{id};實際送給 ASR 的是兩層合併後的結果,
+    同一個詞兩邊都有時以會議層的寫法為準。
+    """
+    if await db.get_user_by_id(user_id) is None:
+        # 開發期退回的 DEFAULT_USER 在 users 表裡不存在 —— 直接 UPDATE 會靜默影響 0 列,
+        # 使用者以為存好了其實沒有。講清楚比裝作成功好。
+        raise HTTPException(404, "使用者不存在(開發期的預設身分沒有帳號,無法存設定)")
+    return {"hotwords": await db.set_user_hotwords(user_id, req.hotwords)}

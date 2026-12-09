@@ -18,6 +18,7 @@ router = APIRouter(prefix="/meetings", tags=["meetings"])
 class CreateMeetingReq(BaseModel):
     title: str | None = None
     tags: list[str] | None = None       # 使用者自訂標籤(選填),如「專案會議」「每週會議」
+    hotwords: list[str] | None = None   # 本場專屬熱詞(選填),與使用者層熱詞合併後送 ASR
 
 
 class TranscriptSegmentIn(BaseModel):
@@ -33,9 +34,10 @@ class PutTranscriptReq(BaseModel):
 
 
 class UpdateMeetingReq(BaseModel):
-    """PATCH 語意:沒帶的欄位不動;tags 帶空陣列 = 清空標籤。"""
+    """PATCH 語意:沒帶的欄位不動;tags / hotwords 帶空陣列 = 清空。"""
     title: str | None = None
     tags: list[str] | None = None
+    hotwords: list[str] | None = None
 
 
 @router.get("/tags")
@@ -53,7 +55,7 @@ async def list_meetings(tags: str | None = None, user: str = Depends(get_current
 
 @router.post("")
 async def create_meeting(req: CreateMeetingReq, user: str = Depends(get_current_user)):
-    return await db.create_meeting(user, req.title, req.tags)
+    return await db.create_meeting(user, req.title, req.tags, req.hotwords)
 
 
 @router.get("/{mid}")
@@ -67,8 +69,11 @@ async def get_meeting(mid: str, user: str = Depends(get_current_user)):
 @router.patch("/{mid}")
 async def update_meeting(mid: str, req: UpdateMeetingReq,
                          user: str = Depends(get_current_user)):
-    """更新會議的標題 / 標籤(標籤是整組覆寫,不是新增)。"""
-    m = await db.update_meeting(user, mid, req.title, req.tags)
+    """更新會議的標題 / 標籤 / 熱詞(標籤與熱詞都是整組覆寫,不是新增)。
+
+    熱詞只影響**之後**錄進來的音訊 —— 已經定稿的段落不會回頭重跑。
+    """
+    m = await db.update_meeting(user, mid, req.title, req.tags, req.hotwords)
     if m is None:
         raise HTTPException(404, "meeting not found")
     return m
