@@ -72,7 +72,7 @@ async def ws_asr(ws: WebSocket):
     user_id = _uid0 or config.DEFAULT_USER
     # 熱詞(ASR context biasing):收到 config 指定 meeting_id 時才讀得到 —— 在那之前
     # 的音訊沒有熱詞可用,這是刻意的:App 本來就會先送 config 再送音訊。
-    hot_words: list = []        # 給 nano 預覽(走 prompt)
+    hot_words: list = []        # 給 nano 預覽(走 funasr 的 hotwords 參數)
     asr_ctx = ""                # 給 Qwen 定稿(走 system message)
     elapsed_ms = 0.0                    # 整場已處理音訊(ms)
     seg_start_ms = 0.0                  # 目前這句開始時間

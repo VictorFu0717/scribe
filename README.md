@@ -655,7 +655,8 @@ STREAM_BACKEND=paraformer python main.py         # 切回舊的輕量預覽
 
 ## 熱詞（ASR context biasing）
 
-把專有名詞先告訴模型，辨識會準很多。實測術語命中 **47% → 90%**、CER **10.2% → 4.1%**
+把專有名詞先告訴模型，辨識會準很多。實測定稿術語命中 **47% → 90%**、CER
+**10.2% → 4.1%**，即時預覽 **58% → 79%**、CER **8.2% → 5.3%**，兩條路誤插入都是 0
 （語料與方法見 `eval/asr_hotwords/`）。
 
 ### 兩層，合併後送模型
@@ -711,7 +712,11 @@ prompt（`fun_asr_nano/inference_vllm.py` 的 `_build_prompt_text`）：有熱�
 > `(inputs, hotwords, language, itn, max_new_tokens, ...)` —— 沒有 `prompt`，
 > 自組的字串會掉進 `**kwargs` 被丟掉，而且看不出任何錯誤，只會「熱詞沒效果」。
 
-預覽這條路的**量化效果還沒測** —— `eval/asr_hotwords` 只涵蓋定稿。
+預覽這條路實測術語命中 **58% → 79%**、CER **8.2% → 5.3%**，救回 6 個詞、弄壞 2 個
+（`試營運`→「市營運」、`檢舉人`→「揀舉人」）。它比定稿吵，但淨效果明確是正的，
+而且預覽本來就只是過渡顯示，最後以定稿為準。跑法見
+`eval/asr_hotwords/run_ws_eval.py` —— 那支走真實 `/ws/asr`，順便驗證熱詞真的有從
+DB 流到兩個引擎。
 
 ## 測試工具
 
@@ -955,7 +960,8 @@ HF_HUB_OFFLINE=1 .venv/bin/python -c "from app import pyannote_diar; print(pyann
 - [x] 會議圖表（agent 工具 `draw_meeting_diagram`，產 Mermaid 由 App 渲染）
 - [x] **會議標籤**（使用者自訂、選填、可多個；助理據此縮小 RAG 檢索範圍）
 - [x] 更新會議（`PATCH /meetings/{id}`：標題 / 標籤 / 熱詞）
-- [x] **熱詞 / context biasing**（使用者層 + 會議層；實測術語命中 47%→90%，見 `eval/asr_hotwords/`）
+- [x] **熱詞 / context biasing**（使用者層 + 會議層；實測定稿術語命中 47%→90%、
+  預覽 58%→79%，見 `eval/asr_hotwords/`）
 - [ ] 帳號審核制 + admin 管理（產品化時;register→待審→核准）
 - [ ] diarization 指定人數（`speaker_count`；pyannote 原生支援 `num_speakers`，待接 API）
 - [ ] **CER 測試集**（3~5 段真實會議 + 人工黃金逐字稿）—— 所有「辨識準確度」改進的前提
