@@ -517,7 +517,7 @@ GET /meetings/{id}/translation?target=en  → {"target","text"}   (未翻過回 
 | `TRANSLATE_MAP_CHARS` | `3000` | 留檔翻譯:超過此長度就分段翻 |
 | `AUTH_MODE` | `jwt` | 身分來源:`jwt`(帳密登入,預設;OpenVPN+Tailscale 並存時的唯一選擇) 或 `tailscale`(whois,全員走 tailnet 才適用) |
 | `AUTH_SECRET` | `dev-insecure...` | JWT 簽章密鑰（`jwt` 模式;**正式務必覆寫**,>=32 bytes）|
-| `AUTH_TTL` | `43200` | token 有效秒數（12h）|
+| `AUTH_TTL` | `604800` | token 有效秒數（7 天）。沒有 refresh／撤銷機制，這個數字 = 手機遺失後的空窗期 |
 | `AUTH_REQUIRED` | `0` | (`jwt` 模式) `1`=強制 Bearer;`0`=沒帶退回 `X-User-Id`/`DEFAULT_USER` |
 | `ADMIN_TOKEN` | *(空)* | 設了才掛載 `/admin` 唯讀 DB 檢視頁;每個資料端點都要帶 `X-Admin-Token` |
 | `UPLOAD_MAX_SEG_SEC` | `30` | 上傳轉錄:過長 VAD 段的再切秒數 |
@@ -898,11 +898,16 @@ docker run --rm -v "$HOME/.cache/huggingface:/c" alpine chown -R $(id -u):$(id -
 `AUTH_REQUIRED=1` 擋不住,因為偽造的 token 驗得過。**正式部署一定要覆寫**:
 
 ```bash
-echo "AUTH_SECRET=$(openssl rand -hex 32)" >> .env    # .gitignore 已擋掉 .env / *.env
+AUTH_SECRET=$(openssl rand -base64 48) ... .venv/bin/python main.py
 ```
 
-換掉的代價只是 App 重新登入一次 —— 帳號密碼都還在 `scribe.db` 的 `users` 表,
-而且 `AUTH_TTL` 預設 12 小時,App 本來就要定期重拿 token。
+> ⚠️ **寫進 `.env` 是沒用的** —— 這個專案沒有載入 `.env`（沒有 python-dotenv，
+> `config.py` 只讀 `os.getenv`）。設在啟動指令或 systemd 的 `Environment=` 才會生效。
+> 寫進 `.env` 會安靜地什麼都不發生，server 繼續用 `config.py` 裡那把公開的預設金鑰。
+
+換掉的代價只是 App 重新登入一次 —— 帳號密碼都還在 `scribe.db` 的 `users` 表。
+注意順序:**換金鑰**會讓所有現有 token 立刻失效(簽章驗不過);只改 `AUTH_TTL`
+不會,已發出的 token 的 `exp` 是簽的時候就烤進去的,要等它自己過期。
 
 ### 驗收
 

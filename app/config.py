@@ -199,7 +199,12 @@ DB_PATH = os.getenv("SCRIBE_DB", "scribe.db")
 # --- 認證 (⑦, JWT bearer) ---
 AUTH_SECRET = os.getenv("AUTH_SECRET", "dev-insecure-secret-change-me-in-production-please")   # 正式務必用環境變數覆寫(>=32 bytes)
 AUTH_ALGO = "HS256"
-AUTH_TTL = int(os.getenv("AUTH_TTL", "43200"))     # token 有效秒數(預設 12h)
+AUTH_TTL = int(os.getenv("AUTH_TTL", "604800"))    # token 有效秒數(預設 7 天)
+# 為什麼是 7 天而不是更久:目前沒有 refresh、也沒有撤銷機制 —— decode_jwt() 只驗簽章
+# 與 exp,不查 DB,所以 token 發出去之後在到期前作廢不掉(改密碼也殺不掉)。
+# TTL 就是手機遺失後的空窗期上限。要再拉長,應該先做 refresh token(短命 access +
+# 長命 refresh 存 DB、可撤銷),而不是把這個數字調大。
+
 # false(開發):端點不強制 token,沒帶就退回 X-User-Id / DEFAULT_USER;/auth/token 未知帳號自動註冊
 # true (正式):所有端點強制 Bearer,沒帶 401;不自動註冊
 AUTH_REQUIRED = os.getenv("AUTH_REQUIRED", "0") in ("1", "true", "True")
